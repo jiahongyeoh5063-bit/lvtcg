@@ -1,0 +1,38 @@
+{
+  "name": "lvtcg",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.34.10",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r --workspace-concurrency=1 build",
+    "dev": "pnpm -r --parallel dev",
+    "dev:api": "pnpm --filter @lvtcg/api dev",
+    "dev:web": "pnpm --filter @lvtcg/web dev",
+    "dev:admin": "pnpm --filter @lvtcg/admin dev",
+    "typecheck": "pnpm -r typecheck",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "pnpm -r test",
+    "db:generate": "pnpm --filter @lvtcg/api db:generate",
+    "db:migrate": "pnpm --filter @lvtcg/api db:migrate",
+    "db:deploy": "pnpm --filter @lvtcg/api db:deploy",
+    "db:seed": "pnpm --filter @lvtcg/api db:seed",
+    "db:reset": "pnpm --filter @lvtcg/api db:reset"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^24.19.5",
+    "eslint": "^10.17.0",
+    "eslint-config-prettier": "^10.2.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "globals": "^17.15.0",
+    "prettier": "^3.10.3",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.76.0"
+  }
+}

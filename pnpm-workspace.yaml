@@ -1,0 +1,9 @@
+packages:
+  - apps/*
+  - packages/*
+
+# pnpm 10 不会自动运行依赖包的安装脚本，这里列出允许运行的包（白名单），防范供应链攻击。
+onlyBuiltDependencies:
+  - '@prisma/engines'
+  - prisma
+  - esbuild

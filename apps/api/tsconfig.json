@@ -1,0 +1,13 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "dist",
+    "types": ["node"],
+    // NestJS 的依赖注入要靠装饰器元数据才能知道构造函数需要哪些参数
+    "experimentalDecorators": true,
+    "emitDecoratorMetadata": true,
+    // 开启 isolatedModules 时，装饰器签名里用到的类型都必须写成 import type，与 Nest 的注入方式冲突，所以这里关闭
+    "isolatedModules": false
+  },
+  "include": ["src", "prisma", "prisma.config.ts", "test", "vitest.config.ts"]
+}

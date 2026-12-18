@@ -1,0 +1,17 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+# ⚠ 按仓库所有者的要求（2026-12-18），apps/api/.env 也提交到 Git。
+# 往里面填真实的数据库连接串或其他密码之后，下一次提交就会把它们推到 GitHub，
+# 并永久留在 Git 历史里。如果密码已经被推上去，请立即去 Neon 重置。
+!apps/api/.env
+apps/api/src/generated/
+*.log
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json

@@ -1,0 +1,953 @@
+// LVTCG 数据库 schema，对应 docs/ARCHITECTURE.md 第 3 节。
+//
+// 约定：
+// - 模型用 PascalCase、字段用 camelCase，都通过 @@map / @map 映射成数据库里的 snake_case。
+// - 主键是 UUID v7（按时间递增，B-tree 索引的写入局部性比随机 v4 好）。
+// - 金额字段以 Sen 结尾，类型为 Int（整数 sen）。
+// - 时间一律为 timestamptz(3)（毫秒精度，带时区）。
+// - Prisma 无法表达的约束（CHECK、触发器、生成列）写在迁移文件的手写 SQL 中，见 migrations/*_init/migration.sql 末尾。
+
+generator client {
+  provider               = "prisma-client"
+  output                 = "../src/generated/prisma"
+  runtime                = "nodejs"
+  moduleFormat           = "esm"
+  generatedFileExtension = "ts"
+  importFileExtension    = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ───────────────────────────── 枚举 ─────────────────────────────
+
+enum AccountStatus {
+  ACTIVE
+  INACTIVE
+
+  @@map("account_status")
+}
+
+enum SubjectType {
+  CUSTOMER
+  STAFF
+
+  @@map("subject_type")
+}
+
+enum TokenPurpose {
+  EMAIL_VERIFY
+  PASSWORD_RESET
+  GUEST_ORDER_ACCESS
+
+  @@map("token_purpose")
+}
+
+enum TokenSubject {
+  CUSTOMER
+  STAFF
+  ORDER
+
+  @@map("token_subject")
+}
+
+enum MyState {
+  JOHOR
+  KEDAH
+  KELANTAN
+  MELAKA
+  NEGERI_SEMBILAN
+  PAHANG
+  PERAK
+  PERLIS
+  PULAU_PINANG
+  SABAH
+  SARAWAK
+  SELANGOR
+  TERENGGANU
+  KUALA_LUMPUR
+  LABUAN
+  PUTRAJAYA
+
+  @@map("my_state")
+}
+
+enum ProductStatus {
+  DRAFT
+  PUBLISHED
+
+  @@map("product_status")
+}
+
+enum InventoryMovementType {
+  IN
+  OUT
+  ADJUSTMENT
+  RESERVED
+  RELEASED
+
+  @@map("inventory_movement_type")
+}
+
+enum InventoryRefType {
+  ORDER
+  MANUAL
+  CREDIT_NOTE
+
+  @@map("inventory_ref_type")
+}
+
+enum ReservationStatus {
+  ACTIVE
+  COMMITTED
+  RELEASED
+
+  @@map("reservation_status")
+}
+
+enum OrderStatus {
+  PENDING_PAYMENT
+  PAYMENT_SUBMITTED
+  PAYMENT_REJECTED
+  PAID
+  PROCESSING
+  SHIPPED
+  DELIVERED
+  CANCELLED
+  EXPIRED
+
+  @@map("order_status")
+}
+
+enum ActorType {
+  CUSTOMER
+  GUEST
+  STAFF
+  SYSTEM
+
+  @@map("actor_type")
+}
+
+enum ReceiptStatus {
+  SUBMITTED
+  APPROVED
+  REJECTED
+
+  @@map("receipt_status")
+}
+
+enum PaymentType {
+  PAYMENT
+  REFUND
+
+  @@map("payment_type")
+}
+
+enum DocumentType {
+  INVOICE
+  CREDIT_NOTE
+
+  @@map("document_type")
+}
+
+enum NotificationChannel {
+  EMAIL
+  WHATSAPP
+  SMS
+
+  @@map("notification_channel")
+}
+
+enum NotificationStatus {
+  PENDING
+  SENT
+  FAILED
+
+  @@map("notification_status")
+}
+
+// ───────────────────────────── 身份与权限 ─────────────────────────────
+
+model Customer {
+  id               String        @id @default(uuid(7)) @db.Uuid
+  /// citext：大小写不敏感，Foo@x.com 和 foo@x.com 视为同一邮箱。删除账号时邮箱会被匿名化，所以不需要部分唯一索引。
+  email            String        @unique @db.Citext
+  passwordHash     String        @map("password_hash")
+  name             String
+  phone            String?
+  emailVerifiedAt  DateTime?     @map("email_verified_at") @db.Timestamptz(3)
+  status           AccountStatus @default(ACTIVE)
+  failedLoginCount Int           @default(0) @map("failed_login_count")
+  lockedUntil      DateTime?     @map("locked_until") @db.Timestamptz(3)
+  lastLoginAt      DateTime?     @map("last_login_at") @db.Timestamptz(3)
+  createdAt        DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt        DateTime?     @map("deleted_at") @db.Timestamptz(3)
+
+  addresses CustomerAddress[]
+  sessions  AuthSession[]
+  cart      Cart?
+  orders    Order[]
+  invoices  Invoice[]
+
+  @@map("customers")
+}
+
+model CustomerAddress {
+  id            String   @id @default(uuid(7)) @db.Uuid
+  customerId    String   @map("customer_id") @db.Uuid
+  label         String?
+  recipientName String   @map("recipient_name")
+  phone         String
+  line1         String
+  line2         String?
+  city          String
+  postcode      String
+  state         MyState
+  country       String   @default("MY") @db.Char(2)
+  isDefault     Boolean  @default(false) @map("is_default")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([customerId])
+  @@map("customer_addresses")
+}
+
+model StaffUser {
+  id                 String        @id @default(uuid(7)) @db.Uuid
+  email              String        @unique @db.Citext
+  passwordHash       String        @map("password_hash")
+  name               String
+  status             AccountStatus @default(ACTIVE)
+  /// TOTP 密钥用 AES-256-GCM 加密后存储，密钥来自环境变量。数据库泄露时 2FA 不会一起失效。
+  totpSecretEnc      Bytes?        @map("totp_secret_enc")
+  totpEnabledAt      DateTime?     @map("totp_enabled_at") @db.Timestamptz(3)
+  mustChangePassword Boolean       @default(false) @map("must_change_password")
+  failedLoginCount   Int           @default(0) @map("failed_login_count")
+  lockedUntil        DateTime?     @map("locked_until") @db.Timestamptz(3)
+  lastLoginAt        DateTime?     @map("last_login_at") @db.Timestamptz(3)
+  createdAt          DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt          DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt          DateTime?     @map("deleted_at") @db.Timestamptz(3)
+
+  roles              StaffUserRole[]
+  sessions           AuthSession[]
+  recoveryCodes      TotpRecoveryCode[]
+  inventoryMovements InventoryMovement[]
+  reviewedReceipts   PaymentReceipt[]
+  recordedPayments   Payment[]
+  orderNotes         OrderNote[]
+  creditNotes        CreditNote[]
+  auditLogs          AuditLog[]
+  settingsUpdated    Setting[]
+
+  @@map("staff_users")
+}
+
+model Role {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  code      String   @unique
+  name      String
+  /// 系统内置角色不能删除，只能调整权限
+  isSystem  Boolean  @default(true) @map("is_system")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  permissions RolePermission[]
+  staffUsers  StaffUserRole[]
+
+  @@map("roles")
+}
+
+model Permission {
+  id          String   @id @default(uuid(7)) @db.Uuid
+  code        String   @unique
+  description String
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  roles RolePermission[]
+
+  @@map("permissions")
+}
+
+/// 关联表：只增删、不修改，所以只有 created_at
+model RolePermission {
+  roleId       String   @map("role_id") @db.Uuid
+  permissionId String   @map("permission_id") @db.Uuid
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+  @@index([permissionId])
+  @@map("role_permissions")
+}
+
+model StaffUserRole {
+  staffUserId String   @map("staff_user_id") @db.Uuid
+  roleId      String   @map("role_id") @db.Uuid
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  staffUser StaffUser @relation(fields: [staffUserId], references: [id], onDelete: Cascade)
+  role      Role      @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@id([staffUserId, roleId])
+  @@index([roleId])
+  @@map("staff_user_roles")
+}
+
+model TotpRecoveryCode {
+  id          String    @id @default(uuid(7)) @db.Uuid
+  staffUserId String    @map("staff_user_id") @db.Uuid
+  codeHash    String    @map("code_hash")
+  usedAt      DateTime? @map("used_at") @db.Timestamptz(3)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  staffUser StaffUser @relation(fields: [staffUserId], references: [id], onDelete: Cascade)
+
+  @@index([staffUserId])
+  @@map("totp_recovery_codes")
+}
+
+/// 一次登录 = 一个会话。refresh token 每次轮换都属于同一个会话；发现重放时吊销整个会话。
+model AuthSession {
+  id           String      @id @default(uuid(7)) @db.Uuid
+  subjectType  SubjectType @map("subject_type")
+  customerId   String?     @map("customer_id") @db.Uuid
+  staffUserId  String?     @map("staff_user_id") @db.Uuid
+  ip           String?     @db.Inet
+  userAgent    String?     @map("user_agent")
+  lastUsedAt   DateTime    @default(now()) @map("last_used_at") @db.Timestamptz(3)
+  expiresAt    DateTime    @map("expires_at") @db.Timestamptz(3)
+  revokedAt    DateTime?   @map("revoked_at") @db.Timestamptz(3)
+  revokeReason String?     @map("revoke_reason")
+  createdAt    DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime    @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  customer      Customer?      @relation(fields: [customerId], references: [id])
+  staffUser     StaffUser?     @relation(fields: [staffUserId], references: [id])
+  refreshTokens RefreshToken[]
+
+  @@index([customerId])
+  @@index([staffUserId])
+  @@map("auth_sessions")
+}
+
+model RefreshToken {
+  id           String    @id @default(uuid(7)) @db.Uuid
+  sessionId    String    @map("session_id") @db.Uuid
+  /// 只存 SHA-256 哈希。数据库泄露也拿不到可用的 token。
+  tokenHash    String    @unique @map("token_hash")
+  expiresAt    DateTime  @map("expires_at") @db.Timestamptz(3)
+  usedAt       DateTime? @map("used_at") @db.Timestamptz(3)
+  replacedById String?   @unique @map("replaced_by_id") @db.Uuid
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  session    AuthSession   @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  replacedBy RefreshToken? @relation("TokenRotation", fields: [replacedById], references: [id])
+  replaces   RefreshToken? @relation("TokenRotation")
+
+  @@index([sessionId])
+  @@map("refresh_tokens")
+}
+
+/// 一次性令牌：邮箱验证、密码重置、游客订单魔法链接。只存哈希。
+model AuthToken {
+  id          String       @id @default(uuid(7)) @db.Uuid
+  purpose     TokenPurpose
+  subjectType TokenSubject @map("subject_type")
+  subjectId   String       @map("subject_id") @db.Uuid
+  tokenHash   String       @unique @map("token_hash")
+  expiresAt   DateTime     @map("expires_at") @db.Timestamptz(3)
+  usedAt      DateTime?    @map("used_at") @db.Timestamptz(3)
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime     @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([subjectType, subjectId, purpose])
+  @@map("auth_tokens")
+}
+
+// ───────────────────────────── 商品与库存 ─────────────────────────────
+
+model Category {
+  id          String    @id @default(uuid(7)) @db.Uuid
+  parentId    String?   @map("parent_id") @db.Uuid
+  name        String
+  /// slug 和 SKU 都是全局唯一、永不复用（含已软删除的记录）。需要时恢复原记录，而不是新建同名记录。
+  slug        String    @unique
+  description String?
+  sortOrder   Int       @default(0) @map("sort_order")
+  isActive    Boolean   @default(true) @map("is_active")
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+
+  parent   Category?  @relation("CategoryTree", fields: [parentId], references: [id])
+  children Category[] @relation("CategoryTree")
+  products Product[]
+
+  @@index([parentId])
+  @@map("categories")
+}
+
+model Product {
+  id           String                   @id @default(uuid(7)) @db.Uuid
+  categoryId   String                   @map("category_id") @db.Uuid
+  name         String
+  slug         String                   @unique
+  description  String                   @default("")
+  status       ProductStatus            @default(DRAFT)
+  /// 由数据库根据 name 和 description 自动生成（GENERATED 列），应用代码不会写这个字段
+  searchVector Unsupported("tsvector")? @map("search_vector")
+  publishedAt  DateTime?                @map("published_at") @db.Timestamptz(3)
+  createdAt    DateTime                 @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime                 @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt    DateTime?                @map("deleted_at") @db.Timestamptz(3)
+
+  category Category         @relation(fields: [categoryId], references: [id])
+  images   ProductImage[]
+  options  ProductOption[]
+  variants ProductVariant[]
+
+  @@index([categoryId])
+  @@index([status, deletedAt])
+  @@index([searchVector], type: Gin)
+  @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "products_name_trgm_idx")
+  @@map("products")
+}
+
+model ProductImage {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  productId String   @map("product_id") @db.Uuid
+  objectKey String   @map("object_key")
+  altText   String?  @map("alt_text")
+  width     Int?
+  height    Int?
+  sortOrder Int      @default(0) @map("sort_order")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([productId])
+  @@map("product_images")
+}
+
+/// 例如「语言」「品相」「版本」
+model ProductOption {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  productId String   @map("product_id") @db.Uuid
+  name      String
+  sortOrder Int      @default(0) @map("sort_order")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  product Product              @relation(fields: [productId], references: [id], onDelete: Cascade)
+  values  ProductOptionValue[]
+
+  @@unique([productId, name])
+  @@map("product_options")
+}
+
+model ProductOptionValue {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  optionId  String   @map("option_id") @db.Uuid
+  value     String
+  sortOrder Int      @default(0) @map("sort_order")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  option   ProductOption        @relation(fields: [optionId], references: [id], onDelete: Cascade)
+  variants VariantOptionValue[]
+
+  @@unique([optionId, value])
+  @@map("product_option_values")
+}
+
+model ProductVariant {
+  id                String    @id @default(uuid(7)) @db.Uuid
+  productId         String    @map("product_id") @db.Uuid
+  sku               String    @unique
+  priceSen          Int       @map("price_sen")
+  compareAtPriceSen Int?      @map("compare_at_price_sen")
+  weightGrams       Int       @default(0) @map("weight_grams")
+  isActive          Boolean   @default(true) @map("is_active")
+  sortOrder         Int       @default(0) @map("sort_order")
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt         DateTime? @map("deleted_at") @db.Timestamptz(3)
+
+  product            Product              @relation(fields: [productId], references: [id])
+  optionValues       VariantOptionValue[]
+  inventoryLevel     InventoryLevel?
+  inventoryMovements InventoryMovement[]
+  reservations       StockReservation[]
+  cartItems          CartItem[]
+  orderItems         OrderItem[]
+
+  @@index([productId])
+  @@map("product_variants")
+}
+
+model VariantOptionValue {
+  variantId     String   @map("variant_id") @db.Uuid
+  optionValueId String   @map("option_value_id") @db.Uuid
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  variant     ProductVariant     @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  optionValue ProductOptionValue @relation(fields: [optionValueId], references: [id], onDelete: Cascade)
+
+  @@id([variantId, optionValueId])
+  @@index([optionValueId])
+  @@map("variant_option_values")
+}
+
+/// 库存余额（缓存）。真正的账本是 inventory_movements；两者在同一事务里更新，
+/// 先 SELECT ... FOR UPDATE 锁住这一行。CHECK 约束保证 0 <= reserved <= on_hand。
+model InventoryLevel {
+  variantId         String   @id @map("variant_id") @db.Uuid
+  onHand            Int      @default(0) @map("on_hand")
+  reserved          Int      @default(0)
+  /// 为空时使用设置里的 inventory.defaultLowStockThreshold
+  lowStockThreshold Int?     @map("low_stock_threshold")
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  variant ProductVariant @relation(fields: [variantId], references: [id])
+
+  @@map("inventory_levels")
+}
+
+/// 库存流水账本：只追加，数据库触发器禁止 UPDATE/DELETE。
+/// 每条流水同时记录 on_hand 和 reserved 的变化量，所以任何时点的余额都可以从流水重新算出来并核对。
+model InventoryMovement {
+  id            String                @id @default(uuid(7)) @db.Uuid
+  variantId     String                @map("variant_id") @db.Uuid
+  type          InventoryMovementType
+  onHandDelta   Int                   @map("on_hand_delta")
+  reservedDelta Int                   @map("reserved_delta")
+  onHandAfter   Int                   @map("on_hand_after")
+  reservedAfter Int                   @map("reserved_after")
+  reason        String
+  refType       InventoryRefType      @map("ref_type")
+  refId         String?               @map("ref_id") @db.Uuid
+  actorType     ActorType             @map("actor_type")
+  actorStaffId  String?               @map("actor_staff_id") @db.Uuid
+  createdAt     DateTime              @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  variant    ProductVariant @relation(fields: [variantId], references: [id])
+  actorStaff StaffUser?     @relation(fields: [actorStaffId], references: [id])
+
+  @@index([variantId, createdAt])
+  @@index([refType, refId])
+  @@map("inventory_movements")
+}
+
+model StockReservation {
+  id          String            @id @default(uuid(7)) @db.Uuid
+  orderItemId String            @unique @map("order_item_id") @db.Uuid
+  variantId   String            @map("variant_id") @db.Uuid
+  quantity    Int
+  status      ReservationStatus @default(ACTIVE)
+  createdAt   DateTime          @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  orderItem OrderItem      @relation(fields: [orderItemId], references: [id])
+  variant   ProductVariant @relation(fields: [variantId], references: [id])
+
+  @@index([variantId, status])
+  @@map("stock_reservations")
+}
+
+// ───────────────────────────── 购物车与订单 ─────────────────────────────
+
+/// 登录用户的购物车用 customer_id 关联；游客的购物车用匿名 Cookie 里 token 的哈希关联。CHECK 约束要求两者至少有一个。
+model Cart {
+  id            String    @id @default(uuid(7)) @db.Uuid
+  customerId    String?   @unique @map("customer_id") @db.Uuid
+  anonTokenHash String?   @unique @map("anon_token_hash")
+  expiresAt     DateTime? @map("expires_at") @db.Timestamptz(3)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  customer Customer?  @relation(fields: [customerId], references: [id])
+  items    CartItem[]
+
+  @@index([expiresAt])
+  @@map("carts")
+}
+
+model CartItem {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  cartId    String   @map("cart_id") @db.Uuid
+  variantId String   @map("variant_id") @db.Uuid
+  quantity  Int
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  cart    Cart           @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  variant ProductVariant @relation(fields: [variantId], references: [id])
+
+  @@unique([cartId, variantId])
+  @@map("cart_items")
+}
+
+model ShippingZone {
+  id                       String    @id @default(uuid(7)) @db.Uuid
+  name                     String
+  states                   MyState[]
+  feeSen                   Int       @map("fee_sen")
+  /// 订单小计达到这个金额就免运费；为空表示不设免运门槛
+  freeShippingThresholdSen Int?      @map("free_shipping_threshold_sen")
+  isActive                 Boolean   @default(true) @map("is_active")
+  sortOrder                Int       @default(0) @map("sort_order")
+  createdAt                DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt                DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  orders Order[]
+
+  @@map("shipping_zones")
+}
+
+model Order {
+  id                   String      @id @default(uuid(7)) @db.Uuid
+  /// 给人看的订单号，如 LV-261218-7KQ3M。随机部分让订单号无法被枚举。
+  orderNumber          String      @unique @map("order_number")
+  customerId           String?     @map("customer_id") @db.Uuid
+  guestEmail           String?     @map("guest_email") @db.Citext
+  contactName          String      @map("contact_name")
+  contactPhone         String      @map("contact_phone")
+  status               OrderStatus @default(PENDING_PAYMENT)
+  /// 下单时的地址快照。之后顾客修改地址簿，不影响这张订单。
+  shippingAddress      Json        @map("shipping_address")
+  shippingZoneId       String      @map("shipping_zone_id") @db.Uuid
+  subtotalSen          Int         @map("subtotal_sen")
+  shippingSen          Int         @map("shipping_sen")
+  taxRateBps           Int         @map("tax_rate_bps")
+  taxSen               Int         @map("tax_sen")
+  totalSen             Int         @map("total_sen")
+  currency             String      @default("MYR") @db.Char(3)
+  reservationExpiresAt DateTime    @map("reservation_expires_at") @db.Timestamptz(3)
+  /// 防止重复提交：同一个 key 再次下单时返回原订单（服务层会校验下单人是否相同）
+  idempotencyKey       String?     @unique @map("idempotency_key")
+  courierName          String?     @map("courier_name")
+  trackingNumber       String?     @map("tracking_number")
+  paidAt               DateTime?   @map("paid_at") @db.Timestamptz(3)
+  shippedAt            DateTime?   @map("shipped_at") @db.Timestamptz(3)
+  deliveredAt          DateTime?   @map("delivered_at") @db.Timestamptz(3)
+  cancelledAt          DateTime?   @map("cancelled_at") @db.Timestamptz(3)
+  createdAt            DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt            DateTime    @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  customer      Customer?            @relation(fields: [customerId], references: [id])
+  shippingZone  ShippingZone         @relation(fields: [shippingZoneId], references: [id])
+  items         OrderItem[]
+  statusHistory OrderStatusHistory[]
+  receipts      PaymentReceipt[]
+  payments      Payment[]
+  notes         OrderNote[]
+  invoice       Invoice?
+  notifications Notification[]
+
+  @@index([customerId, createdAt])
+  @@index([guestEmail])
+  @@index([status, createdAt])
+  @@index([status, reservationExpiresAt])
+  @@map("orders")
+}
+
+model OrderItem {
+  id                   String   @id @default(uuid(7)) @db.Uuid
+  orderId              String   @map("order_id") @db.Uuid
+  variantId            String   @map("variant_id") @db.Uuid
+  productNameSnapshot  String   @map("product_name_snapshot")
+  variantLabelSnapshot String   @map("variant_label_snapshot")
+  skuSnapshot          String   @map("sku_snapshot")
+  unitPriceSen         Int      @map("unit_price_sen")
+  quantity             Int
+  lineTotalSen         Int      @map("line_total_sen")
+  createdAt            DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt            DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  order       Order             @relation(fields: [orderId], references: [id])
+  variant     ProductVariant    @relation(fields: [variantId], references: [id])
+  reservation StockReservation?
+
+  @@index([orderId])
+  @@index([variantId])
+  @@map("order_items")
+}
+
+/// 订单状态变更历史：只追加，数据库触发器禁止 UPDATE/DELETE。
+model OrderStatusHistory {
+  id         String       @id @default(uuid(7)) @db.Uuid
+  orderId    String       @map("order_id") @db.Uuid
+  fromStatus OrderStatus? @map("from_status")
+  toStatus   OrderStatus  @map("to_status")
+  actorType  ActorType    @map("actor_type")
+  actorId    String?      @map("actor_id") @db.Uuid
+  note       String?
+  createdAt  DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  order Order @relation(fields: [orderId], references: [id])
+
+  @@index([orderId, createdAt])
+  @@map("order_status_history")
+}
+
+model PaymentReceipt {
+  id                String        @id @default(uuid(7)) @db.Uuid
+  orderId           String        @map("order_id") @db.Uuid
+  /// 私有桶里的随机文件名。日志里不能出现这个值或它的签名 URL。
+  objectKey         String        @map("object_key")
+  originalFilename  String        @map("original_filename")
+  mimeType          String        @map("mime_type")
+  sizeBytes         Int           @map("size_bytes")
+  sha256            String        @db.Char(64)
+  status            ReceiptStatus @default(SUBMITTED)
+  rejectionReason   String?       @map("rejection_reason")
+  uploadedByType    ActorType     @map("uploaded_by_type")
+  reviewedByStaffId String?       @map("reviewed_by_staff_id") @db.Uuid
+  reviewedAt        DateTime?     @map("reviewed_at") @db.Timestamptz(3)
+  createdAt         DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  order      Order      @relation(fields: [orderId], references: [id])
+  reviewedBy StaffUser? @relation(fields: [reviewedByStaffId], references: [id])
+  payments   Payment[]
+
+  @@index([orderId, createdAt])
+  @@index([status])
+  @@map("payment_receipts")
+}
+
+model Payment {
+  id                String      @id @default(uuid(7)) @db.Uuid
+  orderId           String      @map("order_id") @db.Uuid
+  receiptId         String?     @map("receipt_id") @db.Uuid
+  creditNoteId      String?     @map("credit_note_id") @db.Uuid
+  type              PaymentType
+  /// 总是正数；PAYMENT 还是 REFUND 由 type 决定
+  amountSen         Int         @map("amount_sen")
+  bankReference     String?     @map("bank_reference")
+  receivedOn        DateTime    @map("received_on") @db.Date
+  recordedByStaffId String      @map("recorded_by_staff_id") @db.Uuid
+  createdAt         DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime    @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  order      Order           @relation(fields: [orderId], references: [id])
+  receipt    PaymentReceipt? @relation(fields: [receiptId], references: [id])
+  creditNote CreditNote?     @relation(fields: [creditNoteId], references: [id])
+  recordedBy StaffUser       @relation(fields: [recordedByStaffId], references: [id])
+
+  @@index([orderId])
+  @@index([receivedOn])
+  @@map("payments")
+}
+
+model OrderNote {
+  id          String   @id @default(uuid(7)) @db.Uuid
+  orderId     String   @map("order_id") @db.Uuid
+  staffUserId String   @map("staff_user_id") @db.Uuid
+  body        String
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  order     Order     @relation(fields: [orderId], references: [id])
+  staffUser StaffUser @relation(fields: [staffUserId], references: [id])
+
+  @@index([orderId])
+  @@map("order_notes")
+}
+
+// ───────────────────────────── 账务 ─────────────────────────────
+
+/// 不跳号的单据编号计数器。开发票时 SELECT ... FOR UPDATE 锁住对应行，并在同一事务里 +1。
+/// 事务回滚时编号也一起回滚，所以不会出现空号（PostgreSQL 的 SEQUENCE 做不到这一点）。
+model DocumentSequence {
+  id         String       @id @default(uuid(7)) @db.Uuid
+  docType    DocumentType @map("doc_type")
+  year       Int
+  lastNumber Int          @default(0) @map("last_number")
+  createdAt  DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt  DateTime     @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([docType, year])
+  @@map("document_sequences")
+}
+
+/// 发票开出后不可修改：数据库触发器只允许 pdf_object_key 从空值写入一次。更正只能开红字发票（credit note）。
+model Invoice {
+  id             String   @id @default(uuid(7)) @db.Uuid
+  invoiceNumber  String   @unique @map("invoice_number")
+  orderId        String   @unique @map("order_id") @db.Uuid
+  customerId     String?  @map("customer_id") @db.Uuid
+  issuedAt       DateTime @map("issued_at") @db.Timestamptz(3)
+  /// 开票当时的公司信息快照（名称、注册号、SST 号、地址）
+  sellerSnapshot Json     @map("seller_snapshot")
+  billToSnapshot Json     @map("bill_to_snapshot")
+  subtotalSen    Int      @map("subtotal_sen")
+  shippingSen    Int      @map("shipping_sen")
+  taxLabel       String   @map("tax_label")
+  taxRateBps     Int      @map("tax_rate_bps")
+  taxSen         Int      @map("tax_sen")
+  totalSen       Int      @map("total_sen")
+  currency       String   @default("MYR") @db.Char(3)
+  pdfObjectKey   String?  @map("pdf_object_key")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  order       Order         @relation(fields: [orderId], references: [id])
+  customer    Customer?     @relation(fields: [customerId], references: [id])
+  lines       InvoiceLine[]
+  creditNotes CreditNote[]
+
+  @@index([customerId, issuedAt])
+  @@index([issuedAt])
+  @@map("invoices")
+}
+
+model InvoiceLine {
+  id           String   @id @default(uuid(7)) @db.Uuid
+  invoiceId    String   @map("invoice_id") @db.Uuid
+  description  String
+  sku          String
+  quantity     Int
+  unitPriceSen Int      @map("unit_price_sen")
+  lineTotalSen Int      @map("line_total_sen")
+  sortOrder    Int      @default(0) @map("sort_order")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  invoice         Invoice          @relation(fields: [invoiceId], references: [id])
+  creditNoteLines CreditNoteLine[]
+
+  @@index([invoiceId])
+  @@map("invoice_lines")
+}
+
+model CreditNote {
+  id               String   @id @default(uuid(7)) @db.Uuid
+  creditNoteNumber String   @unique @map("credit_note_number")
+  invoiceId        String   @map("invoice_id") @db.Uuid
+  reason           String
+  restock          Boolean  @default(false)
+  subtotalSen      Int      @map("subtotal_sen")
+  shippingSen      Int      @default(0) @map("shipping_sen")
+  taxSen           Int      @map("tax_sen")
+  totalSen         Int      @map("total_sen")
+  issuedByStaffId  String   @map("issued_by_staff_id") @db.Uuid
+  issuedAt         DateTime @map("issued_at") @db.Timestamptz(3)
+  pdfObjectKey     String?  @map("pdf_object_key")
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  invoice  Invoice          @relation(fields: [invoiceId], references: [id])
+  issuedBy StaffUser        @relation(fields: [issuedByStaffId], references: [id])
+  lines    CreditNoteLine[]
+  payments Payment[]
+
+  @@index([invoiceId])
+  @@index([issuedAt])
+  @@map("credit_notes")
+}
+
+model CreditNoteLine {
+  id            String   @id @default(uuid(7)) @db.Uuid
+  creditNoteId  String   @map("credit_note_id") @db.Uuid
+  invoiceLineId String?  @map("invoice_line_id") @db.Uuid
+  description   String
+  quantity      Int
+  unitPriceSen  Int      @map("unit_price_sen")
+  lineTotalSen  Int      @map("line_total_sen")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  creditNote  CreditNote   @relation(fields: [creditNoteId], references: [id])
+  invoiceLine InvoiceLine? @relation(fields: [invoiceLineId], references: [id])
+
+  @@index([creditNoteId])
+  @@map("credit_note_lines")
+}
+
+// ───────────────────────────── 设置、审计、通知 ─────────────────────────────
+
+/// key 对应 packages/shared/src/settings.ts 里的 SETTINGS_SCHEMAS；value 的格式由对应的 Zod schema 校验
+model Setting {
+  key              String   @id
+  value            Json
+  updatedByStaffId String?  @map("updated_by_staff_id") @db.Uuid
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  updatedBy StaffUser? @relation(fields: [updatedByStaffId], references: [id])
+
+  @@map("settings")
+}
+
+model BankAccount {
+  id            String   @id @default(uuid(7)) @db.Uuid
+  bankName      String   @map("bank_name")
+  accountName   String   @map("account_name")
+  accountNumber String   @map("account_number")
+  isActive      Boolean  @default(true) @map("is_active")
+  sortOrder     Int      @default(0) @map("sort_order")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("bank_accounts")
+}
+
+/// 审计日志：只追加，数据库触发器禁止 UPDATE/DELETE。before/after 在写入前已脱敏（不含密码哈希、令牌）。
+model AuditLog {
+  id           String    @id @default(uuid(7)) @db.Uuid
+  actorType    ActorType @map("actor_type")
+  actorStaffId String?   @map("actor_staff_id") @db.Uuid
+  action       String
+  entityType   String    @map("entity_type")
+  /// 用文本而不是 uuid：有些实体的主键不是 uuid，例如 settings 表的 key
+  entityId     String?   @map("entity_id")
+  before       Json?
+  after        Json?
+  ip           String?   @db.Inet
+  userAgent    String?   @map("user_agent")
+  requestId    String?   @map("request_id")
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  actorStaff StaffUser? @relation(fields: [actorStaffId], references: [id])
+
+  @@index([entityType, entityId])
+  @@index([actorStaffId, createdAt])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+/// 通知发件箱：和业务变更在同一事务里写入，由 Worker 读出后发送，失败会重试。
+model Notification {
+  id             String              @id @default(uuid(7)) @db.Uuid
+  channel        NotificationChannel
+  template       String
+  recipient      String
+  payload        Json
+  status         NotificationStatus  @default(PENDING)
+  attempts       Int                 @default(0)
+  lastError      String?             @map("last_error")
+  nextAttemptAt  DateTime            @default(now()) @map("next_attempt_at") @db.Timestamptz(3)
+  relatedOrderId String?             @map("related_order_id") @db.Uuid
+  sentAt         DateTime?           @map("sent_at") @db.Timestamptz(3)
+  createdAt      DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime            @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  relatedOrder Order? @relation(fields: [relatedOrderId], references: [id])
+
+  @@index([status, nextAttemptAt])
+  @@index([relatedOrderId])
+  @@map("notifications")
+}
